@@ -1,0 +1,6 @@
+{
+  "name": "OmniPedia — Universal Knowledge",
+  "description": "Open, peer-reviewed universal encyclopedia built for clarity, verification, and cross-disciplinary knowledge discovery.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

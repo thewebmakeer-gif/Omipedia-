@@ -1,12 +1,18 @@
+import crisprImg from '../assets/images/crispr_dna_1795935107534.jpg';
+import infraredNebulaImg from '../assets/images/infrared_nebula_1795935109365.jpg';
+import jwstImg from '../assets/images/jwst_telescope_1795935107039.jpg';
+import printingPressImg from '../assets/images/printing_press_1795935109324.jpg';
+import quantumImg from '../assets/images/quantum_computer_1795935108572.jpg';
+import observatoryImg from '../assets/images/science_observatory_1795935109821.jpg';
 import { Article, CategoryId, CategoryInfo } from '../types';
 
 export const IMAGES = {
-  jwst: '/src/assets/images/jwst_telescope_1795935107039.jpg',
-  quantum: '/src/assets/images/quantum_computer_1795935108572.jpg',
-  crispr: '/src/assets/images/crispr_dna_1795935107534.jpg',
-  printingPress: '/src/assets/images/printing_press_1795935109324.jpg',
-  observatory: '/src/assets/images/science_observatory_1795935109821.jpg',
-  infraredNebula: '/src/assets/images/infrared_nebula_1795935109365.jpg',
+  jwst: jwstImg,
+  quantum: quantumImg,
+  crispr: crisprImg,
+  printingPress: printingPressImg,
+  observatory: observatoryImg,
+  infraredNebula: infraredNebulaImg,
 } as const;
 
 export const CATEGORIES: CategoryInfo[] = [

@@ -12,8 +12,8 @@ const USER_AGENT = 'OmniPedia/1.0 (Universal Knowledge Encyclopedia; contact: ed
 
 interface PhotoCandidate {
   url: string;
-  source: 'real';
-  provider: 'Wikimedia Commons' | 'Wikipedia' | 'Unsplash' | 'Pexels';
+  source: 'real' | 'ai';
+  provider: 'Wikimedia Commons' | 'Wikipedia' | 'Unsplash' | 'Pexels' | 'OmniPedia AI';
   attribution?: string;
   license?: string;
   sourcePageUrl?: string;
@@ -132,11 +132,28 @@ function isAuthenticPhotoFilename(nameOrUrl: string): boolean {
   return true;
 }
 
+function getOptionalCredential(envName: string): string | null {
+  const raw = process.env[envName]?.trim();
+  if (!raw) return null;
+  if (/^(my_|your_|replace|placeholder|changeme|example|none|null|undefined)/i.test(raw)) {
+    return null;
+  }
+  return raw;
+}
+
+function sanitizeImageSearchQuery(raw: string): string {
+  return raw
+    .replace(/\s*\([^)]*\)\s*/g, ' ')
+    .replace(/["""''`]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function isValidDimensions(width?: number, height?: number): boolean {
   if (!width || !height) return false;
-  if (width < 460 || height < 290) return false;
+  if (width < 360 || height < 240) return false;
   const ratio = width / height;
-  if (ratio < 0.52 || ratio > 2.6) return false;
+  if (ratio < 0.48 || ratio > 2.75) return false;
   return true;
 }
 
@@ -252,7 +269,7 @@ async function fetchWikipediaLeadPhoto(
 async function searchWikimediaCommonsPhotos(
   query: string
 ): Promise<{ candidates: PhotoCandidate[]; error: boolean }> {
-  const cleaned = query.trim();
+  const cleaned = sanitizeImageSearchQuery(query);
   if (!cleaned) return { candidates: [], error: false };
 
   const params = new URLSearchParams({
@@ -260,7 +277,7 @@ async function searchWikimediaCommonsPhotos(
     generator: 'search',
     gsrsearch: `${cleaned} filetype:bitmap`,
     gsrnamespace: '6',
-    gsrlimit: '10',
+    gsrlimit: '12',
     prop: 'imageinfo',
     iiprop: 'url|size|mime|extmetadata',
     iiurlwidth: '1280',
@@ -372,11 +389,14 @@ async function searchWikimediaCommonsPhotos(
 }
 
 async function searchUnsplashPhotos(query: string): Promise<PhotoCandidate[]> {
-  const apiKey = process.env.UNSPLASH_ACCESS_KEY?.trim();
+  const apiKey = getOptionalCredential('UNSPLASH_ACCESS_KEY');
   if (!apiKey) return [];
 
+  const cleaned = sanitizeImageSearchQuery(query);
+  if (!cleaned) return [];
+
   const params = new URLSearchParams({
-    query: query.trim(),
+    query: cleaned,
     per_page: '6',
     orientation: 'landscape',
     content_filter: 'high',
@@ -418,11 +438,14 @@ async function searchUnsplashPhotos(query: string): Promise<PhotoCandidate[]> {
 }
 
 async function searchPexelsPhotos(query: string): Promise<PhotoCandidate[]> {
-  const apiKey = process.env.PEXELS_API_KEY?.trim();
+  const apiKey = getOptionalCredential('PEXELS_API_KEY');
   if (!apiKey) return [];
 
+  const cleaned = sanitizeImageSearchQuery(query);
+  if (!cleaned) return [];
+
   const params = new URLSearchParams({
-    query: query.trim(),
+    query: cleaned,
     per_page: '6',
     orientation: 'landscape',
   });
@@ -459,6 +482,54 @@ async function searchPexelsPhotos(query: string): Promise<PhotoCandidate[]> {
     }));
 }
 
+/**
+ * Optional AI image-generation hook. Runs ONLY when:
+ * 1) No authentic real photograph was found from Wikimedia Commons / Wikipedia / optional photo APIs.
+ * 2) AI_IMAGE_API_URL is explicitly configured by the deployment owner.
+ * Never requires paid subscriptions or blocks startup when absent.
+ */
+async function resolveOptionalAiImage(subject: string): Promise<PhotoCandidate | null> {
+  const endpoint = getOptionalCredential('AI_IMAGE_API_URL');
+  if (!endpoint) return null;
+
+  const apiKey = getOptionalCredential('AI_IMAGE_API_KEY');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 9000);
+  try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    if (apiKey) {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ prompt: `Editorial encyclopedia photograph representing ${subject}` }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('json')) return null;
+    const data = (await res.json()) as { url?: string; imageUrl?: string };
+    const url = (data.url || data.imageUrl || '').trim();
+    if (!url || !/^https?:\/\//i.test(url)) return null;
+    return {
+      url,
+      source: 'ai',
+      provider: 'OmniPedia AI',
+      attribution: 'AI-generated editorial illustration',
+      isPortrait: false,
+      score: 20,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function setCache(key: string, candidates: PhotoCandidate[]) {
   if (imageCache.size >= MAX_CACHE_ENTRIES) {
     const oldestKey = imageCache.keys().next().value;
@@ -488,7 +559,7 @@ async function resolveRealPhotoCandidates(
       let hadUpstreamError = false;
       const allCandidates: PhotoCandidate[] = [];
 
-      // Step 1A: Canonical Wikipedia lead photograph (1 lightweight request, human-curated)
+      // Step 1A: Primary free source — canonical Wikipedia/Wikimedia Commons lead photograph
       if (wikiTitle) {
         const wikiLead = await fetchWikipediaLeadPhoto(wikiTitle);
         if (wikiLead.error) hadUpstreamError = true;
@@ -497,15 +568,16 @@ async function resolveRealPhotoCandidates(
         }
       }
 
-      // Step 1B: Search Wikimedia Commons if we don't yet have a canonical real photograph
+      // Step 1B: Primary free source — Wikimedia Commons public API search (no API key needed)
       if (allCandidates.length === 0) {
-        const commonsRes = await searchWikimediaCommonsPhotos(subject);
+        const cleanQuery = sanitizeImageSearchQuery(subject);
+        const commonsRes = await searchWikimediaCommonsPhotos(cleanQuery);
         if (commonsRes.error) hadUpstreamError = true;
         allCandidates.push(...commonsRes.candidates);
 
-        // If multi-word query returned 0 hits cleanly, try concise 2-word core query
+        // Retry with concise 2-word core keywords if multi-word query had 0 matches
         if (allCandidates.length === 0 && !commonsRes.error) {
-          const coreWords = extractKeywords(subject);
+          const coreWords = extractKeywords(cleanQuery);
           if (coreWords.length > 2) {
             const conciseQuery = coreWords.slice(0, 2).join(' ');
             const retryRes = await searchWikimediaCommonsPhotos(conciseQuery);
@@ -515,13 +587,21 @@ async function resolveRealPhotoCandidates(
         }
       }
 
-      // Step 1C: Official Unsplash & Pexels APIs (if configured in environment variables)
+      // Step 1C: Optional Unsplash & Pexels APIs — used ONLY when their API keys are configured
       if (allCandidates.length === 0) {
         const [unsplash, pexels] = await Promise.all([
           searchUnsplashPhotos(subject),
           searchPexelsPhotos(subject),
         ]);
         allCandidates.push(...unsplash, ...pexels);
+      }
+
+      // Step 2: Optional configured AI image-generation service (only if no real photo was found)
+      if (allCandidates.length === 0) {
+        const aiCandidate = await resolveOptionalAiImage(subject);
+        if (aiCandidate) {
+          allCandidates.push(aiCandidate);
+        }
       }
 
       // Deduplicate by URL and sort by relevance/quality score
@@ -1050,6 +1130,23 @@ async function createServer() {
   const app = express();
   app.use(express.json());
 
+  // Allow GitHub Pages frontend to call this Express API if hosted separately
+  const allowedOrigin = (process.env.CORS_ORIGIN || 'https://thewebmakeer-gif.github.io').trim();
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && (allowedOrigin === '*' || origin === allowedOrigin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Accept');
+    }
+    if (req.method === 'OPTIONS') {
+      res.sendStatus(204);
+      return;
+    }
+    next();
+  });
+
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok' });
   });
@@ -1149,11 +1246,13 @@ async function createServer() {
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
+      base: '/',
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else if (fs.existsSync(distDir)) {
+    app.use('/Omipedia-', express.static(distDir));
     app.use(express.static(distDir));
     app.use((_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));

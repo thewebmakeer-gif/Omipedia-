@@ -1,4 +1,5 @@
 import { ResolvedImageInfo } from '../types';
+import { canUseBackendApi, getApiUrl } from './apiConfig';
 
 interface ResolveOptions {
   subject: string;
@@ -65,13 +66,21 @@ export function isAuthenticRealPhotoUrl(urlOrName?: string): boolean {
 
 function isValidDims(w?: number, h?: number): boolean {
   if (!w || !h) return false;
-  if (w < 480 || h < 300) return false;
+  if (w < 360 || h < 240) return false;
   const ratio = w / h;
-  return ratio >= 0.52 && ratio <= 2.6;
+  return ratio >= 0.48 && ratio <= 2.75;
+}
+
+function sanitizeSearchQuery(raw: string): string {
+  return raw
+    .replace(/\s*\([^)]*\)\s*/g, ' ')
+    .replace(/["""''`]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 function extractKeywords(text: string): string[] {
-  return text
+  return sanitizeSearchQuery(text)
     .toLowerCase()
     .replace(/[^a-z0-9\s-]/g, ' ')
     .split(/\s+/)
@@ -84,6 +93,8 @@ async function resolveViaBackendApi(
   excludeUrls?: string[],
   signal?: AbortSignal
 ): Promise<ResolvedImageInfo | null> {
+  if (!canUseBackendApi()) return null;
+
   try {
     const params = new URLSearchParams({ subject });
     if (wikiTitle) params.set('wikiTitle', wikiTitle);
@@ -91,7 +102,7 @@ async function resolveViaBackendApi(
       params.set('exclude', excludeUrls.slice(0, 6).join(','));
     }
 
-    const res = await fetch(`/api/images/resolve?${params.toString()}`, {
+    const res = await fetch(getApiUrl(`/api/images/resolve?${params.toString()}`), {
       method: 'GET',
       headers: { Accept: 'application/json' },
       signal,
@@ -179,14 +190,17 @@ async function resolveViaDirectWikimedia(
     }
   }
 
-  // 2. Search Wikimedia Commons for authentic photographs
-  try {
+  // 2. Search Wikimedia Commons public API for authentic photographs (no API key required)
+  const searchCommonsOnce = async (queryText: string): Promise<ResolvedImageInfo | null> => {
+    const cleaned = sanitizeSearchQuery(queryText);
+    if (!cleaned) return null;
+
     const cmParams = new URLSearchParams({
       action: 'query',
       generator: 'search',
-      gsrsearch: `${subject} filetype:bitmap`,
+      gsrsearch: `${cleaned} filetype:bitmap`,
       gsrnamespace: '6',
-      gsrlimit: '10',
+      gsrlimit: '12',
       prop: 'imageinfo',
       iiprop: 'url|size|mime|extmetadata',
       iiurlwidth: '1280',
@@ -219,13 +233,14 @@ async function resolveViaDirectWikimedia(
               ImageDescription?: { value?: string };
               ObjectName?: { value?: string };
               LicenseShortName?: { value?: string };
+              Categories?: { value?: string };
             };
           }>;
         }>;
       };
     };
 
-    const keywords = extractKeywords(subject);
+    const keywords = extractKeywords(cleaned);
     const ranked: Array<ResolvedImageInfo & { score: number }> = [];
 
     for (const page of cmData.query?.pages ?? []) {
@@ -235,6 +250,11 @@ async function resolveViaDirectWikimedia(
       const mime = (info.mime ?? '').toLowerCase();
       if (!['image/jpeg', 'image/webp', 'image/png'].includes(mime)) continue;
       if (!isAuthenticRealPhotoUrl(title)) continue;
+
+      const categories = stripHtml(info.extmetadata?.Categories?.value).toLowerCase();
+      if (/(diagrams|maps of|coats of arms|flags of|screenshots|scanned pages|book covers)/i.test(categories)) {
+        continue;
+      }
 
       const url = info.thumburl || info.url;
       const w = info.thumbwidth || info.width;
@@ -251,6 +271,7 @@ async function resolveViaDirectWikimedia(
       let score = 50 + Math.max(0, 12 - (page.index ?? 10)) * 2;
       score += (matched / Math.max(1, keywords.length)) * 25;
       if (mime === 'image/jpeg' || mime === 'image/webp') score += 10;
+      if ((w ?? 0) >= 1000) score += 6;
       if (ratio >= 1.1 && ratio <= 2.1) score += 8;
 
       const artist = stripHtml(info.extmetadata?.Artist?.value);
@@ -284,6 +305,18 @@ async function resolveViaDirectWikimedia(
       height: best.height,
       isPortrait: best.isPortrait,
     };
+  };
+
+  try {
+    const primaryHit = await searchCommonsOnce(subject);
+    if (primaryHit) return primaryHit;
+
+    // Retry with concise 2-word core keywords if multi-word search returned no results
+    const coreWords = extractKeywords(subject);
+    if (coreWords.length > 2) {
+      return await searchCommonsOnce(coreWords.slice(0, 2).join(' '));
+    }
+    return null;
   } catch (err) {
     if ((err as Error)?.name === 'AbortError') throw err;
     return null;
@@ -299,13 +332,14 @@ async function resolveViaDirectWikimedia(
 export async function resolveSubjectImage(options: ResolveOptions): Promise<ResolvedImageInfo> {
   const { subject, wikiTitle, preferredRealUrl, aiFallbackSrc, excludeUrls, signal } = options;
   const cleanSubject = subject.trim();
-  const cacheKey = `${cleanSubject.toLowerCase()}||${(wikiTitle ?? '').toLowerCase()}||${aiFallbackSrc ?? ''}`;
+  const excludedSet = new Set(excludeUrls ?? []);
+  const cacheKey = `${cleanSubject.toLowerCase()}||${(wikiTitle ?? '').toLowerCase()}||${aiFallbackSrc ?? ''}||${[...excludedSet].sort().join(',')}`;
 
   const cached = clientCache.get(cacheKey);
   if (cached) return cached;
 
-  // If caller already supplied a verified authentic real photograph URL (not an SVG/flag/logo), use it directly
-  if (preferredRealUrl && isAuthenticRealPhotoUrl(preferredRealUrl)) {
+  // If caller already supplied a verified authentic real photograph URL (not excluded or an SVG/flag/logo), use it directly
+  if (preferredRealUrl && !excludedSet.has(preferredRealUrl) && isAuthenticRealPhotoUrl(preferredRealUrl)) {
     const direct: ResolvedImageInfo = {
       url: preferredRealUrl,
       source: 'real',

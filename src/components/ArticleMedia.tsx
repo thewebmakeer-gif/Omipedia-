@@ -19,6 +19,8 @@ interface ArticleMediaProps {
   label?: string;
   /** Optional callback receiving attribution & source metadata once resolved */
   onResolved?: (info: ResolvedImageInfo) => void;
+  /** Display a small, unobtrusive source credit in the corner of the image (defaults to true) */
+  showSourceAttribution?: boolean;
 }
 
 function ScientificDiagram({ type, label }: { type?: Article['diagramType']; label?: string }) {
@@ -267,11 +269,13 @@ export function ArticleMedia({
   className = '',
   label,
   onResolved,
+  showSourceAttribution = true,
 }: ArticleMediaProps) {
   const [resolved, setResolved] = useState<ResolvedImageInfo | null>(null);
   const [isResolving, setIsResolving] = useState<boolean>(Boolean(src || subject || wikiTitle));
   const [candidateIndex, setCandidateIndex] = useState<number>(0);
   const [imgLoaded, setImgLoaded] = useState<boolean>(false);
+  const [retriedAfterSrcFailure, setRetriedAfterSrcFailure] = useState<boolean>(false);
 
   const excludeKey = (excludeUrls ?? []).join('|');
 
@@ -279,6 +283,7 @@ export function ArticleMedia({
     const controller = new AbortController();
     setCandidateIndex(0);
     setImgLoaded(false);
+    setRetriedAfterSrcFailure(false);
 
     if (!src && !subject && !wikiTitle) {
       if (aiFallbackSrc) {
@@ -344,11 +349,42 @@ export function ArticleMedia({
     setImgLoaded(false);
     if (candidateIndex + 1 < candidateUrls.length) {
       setCandidateIndex((prev) => prev + 1);
-    } else {
-      // Exhausted real photos and AI fallback -> cleanly show default placeholder
-      setCandidateIndex(candidateUrls.length);
-      onResolved?.({ url: '', source: 'placeholder', provider: 'Placeholder' });
+      return;
     }
+
+    // If a pre-supplied preferredRealUrl failed before Wikimedia Commons was queried, query Commons now
+    if (!retriedAfterSrcFailure && src && (subject || wikiTitle)) {
+      setRetriedAfterSrcFailure(true);
+      setIsResolving(true);
+      const nextExcludes = [...(excludeUrls ?? []), src, ...(activeUrl && activeUrl !== src ? [activeUrl] : [])];
+      void resolveSubjectImage({
+        subject: subject || wikiTitle || alt,
+        wikiTitle,
+        preferredRealUrl: undefined,
+        aiFallbackSrc,
+        excludeUrls: nextExcludes,
+      })
+        .then((info) => {
+          setCandidateIndex(0);
+          setResolved(info);
+          setIsResolving(false);
+          onResolved?.(info);
+        })
+        .catch(() => {
+          const fallbackInfo: ResolvedImageInfo = aiFallbackSrc
+            ? { url: aiFallbackSrc, source: 'ai', provider: 'OmniPedia AI' }
+            : { url: '', source: 'placeholder', provider: 'Placeholder' };
+          setCandidateIndex(0);
+          setResolved(fallbackInfo);
+          setIsResolving(false);
+          onResolved?.(fallbackInfo);
+        });
+      return;
+    }
+
+    // Exhausted real photos and AI fallback -> cleanly show default placeholder (never broken image)
+    setCandidateIndex(candidateUrls.length);
+    onResolved?.({ url: '', source: 'placeholder', provider: 'Placeholder' });
   };
 
   if (isResolving && !activeUrl) {
@@ -373,6 +409,21 @@ export function ArticleMedia({
 
   const isPortrait = Boolean(resolved?.isPortrait && candidateIndex === 0);
 
+  const isUsingAiFallback =
+    resolved?.source === 'ai' || (Boolean(aiFallbackSrc) && activeUrl === aiFallbackSrc);
+
+  const sourceCreditLabel = (() => {
+    if (!showSourceAttribution || !imgLoaded) return null;
+    if (isUsingAiFallback) return 'Editorial illustration';
+    if (resolved?.provider === 'Unsplash' || resolved?.provider === 'Pexels') {
+      return `Photo: ${resolved.provider}`;
+    }
+    if (resolved?.source === 'real') {
+      return 'Photo: Wikimedia Commons';
+    }
+    return null;
+  })();
+
   return (
     <div className={`relative overflow-hidden bg-slate-100 dark:bg-slate-800 ${className}`}>
       {!imgLoaded && (
@@ -394,6 +445,14 @@ export function ArticleMedia({
           isPortrait ? 'object-top' : 'object-center'
         } ${imgLoaded ? 'opacity-100' : 'opacity-0'}`}
       />
+      {sourceCreditLabel && (
+        <span
+          aria-label={`Image source: ${sourceCreditLabel}`}
+          className="pointer-events-none absolute right-2 bottom-2 rounded bg-slate-950/60 px-1.5 py-0.5 text-[10px] leading-tight font-medium tracking-tight text-white/90 backdrop-blur-[2px]"
+        >
+          {sourceCreditLabel}
+        </span>
+      )}
     </div>
   );
 }

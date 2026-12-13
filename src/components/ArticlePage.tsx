@@ -598,6 +598,7 @@ export function ArticlePage({ slug, onNavigate }: ArticlePageProps) {
                 diagramType={article.diagramType}
                 label={article.subdiscipline.toUpperCase()}
                 onResolved={setHeroImageInfo}
+                showSourceAttribution={false}
                 className="h-full w-full"
               />
             </div>
@@ -605,7 +606,7 @@ export function ArticlePage({ slug, onNavigate }: ArticlePageProps) {
               <span>{article.heroCaption}</span>
               {heroImageInfo && heroImageInfo.source === 'real' && (
                 <span className="mt-1 block text-[11px] text-slate-400 dark:text-slate-500">
-                  Photograph:{' '}
+                  Photo source:{' '}
                   {heroImageInfo.sourcePageUrl ? (
                     <a
                       href={heroImageInfo.sourcePageUrl}
@@ -613,17 +614,27 @@ export function ArticlePage({ slug, onNavigate }: ArticlePageProps) {
                       rel="noopener noreferrer"
                       className="underline decoration-slate-300 underline-offset-2 hover:text-slate-600 dark:decoration-slate-600 dark:hover:text-slate-300"
                     >
-                      {heroImageInfo.attribution || heroImageInfo.provider}
+                      {heroImageInfo.attribution &&
+                      !/wikimedia commons/i.test(heroImageInfo.attribution) &&
+                      (heroImageInfo.provider === 'Wikimedia Commons' ||
+                        heroImageInfo.provider === 'Wikipedia')
+                        ? `${heroImageInfo.attribution} (Wikimedia Commons)`
+                        : heroImageInfo.attribution || 'Wikimedia Commons'}
                     </a>
                   ) : (
-                    <span>{heroImageInfo.attribution || heroImageInfo.provider}</span>
+                    <span>
+                      {heroImageInfo.attribution ||
+                        (heroImageInfo.provider === 'Wikipedia'
+                          ? 'Wikimedia Commons'
+                          : heroImageInfo.provider)}
+                    </span>
                   )}
                   {heroImageInfo.license ? ` · ${heroImageInfo.license}` : ''}
                 </span>
               )}
               {heroImageInfo && heroImageInfo.source === 'ai' && (
                 <span className="mt-1 block text-[11px] text-slate-400 dark:text-slate-500">
-                  Editorial fallback illustration (no matching photograph available).
+                  Source: Editorial fallback illustration (no matching photograph available).
                 </span>
               )}
             </figcaption>

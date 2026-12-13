@@ -5,6 +5,7 @@ import {
   DynamicPopularTopic,
   HomepageFeedData,
 } from '../types';
+import { canUseBackendApi, getApiUrl } from './apiConfig';
 import { isAuthenticRealPhotoUrl } from './imageResolver';
 import { encodeWikiSlug } from './wikipedia';
 
@@ -156,38 +157,59 @@ async function fetchDirectlyFromWikipedia(
   signal?: AbortSignal
 ): Promise<HomepageFeedData> {
   const now = new Date();
-  const y = now.getUTCFullYear();
-  const m = String(now.getUTCMonth() + 1).padStart(2, '0');
-  const d = String(now.getUTCDate()).padStart(2, '0');
-  const feedDateLabel = now.toLocaleDateString('en-GB', {
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-    timeZone: 'UTC',
+  const buildDate = (dateObj: Date) => ({
+    y: String(dateObj.getUTCFullYear()),
+    m: String(dateObj.getUTCMonth() + 1).padStart(2, '0'),
+    d: String(dateObj.getUTCDate()).padStart(2, '0'),
+    label: dateObj.toLocaleDateString('en-GB', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      timeZone: 'UTC',
+    }),
   });
 
-  const [featuredRes, recentRes] = await Promise.all([
-    fetch(`https://en.wikipedia.org/api/rest_v1/feed/featured/${y}/${m}/${d}`, {
+  const today = buildDate(now);
+  const yesterday = buildDate(new Date(now.getTime() - 24 * 60 * 60 * 1000));
+  let feedDateLabel = today.label;
+
+  const recentPromise = fetch(
+    `https://en.wikipedia.org/w/api.php?` +
+      new URLSearchParams({
+        action: 'query',
+        list: 'recentchanges',
+        rcnamespace: '0',
+        rctype: 'edit|new',
+        rcprop: 'title|comment|timestamp|sizes',
+        rcshow: '!bot|!minor|!redirect',
+        rclimit: '30',
+        format: 'json',
+        formatversion: '2',
+        origin: '*',
+      }).toString(),
+    { signal }
+  );
+
+  let featuredRes = await fetch(
+    `https://en.wikipedia.org/api/rest_v1/feed/featured/${today.y}/${today.m}/${today.d}`,
+    {
       headers: { Accept: 'application/json' },
       signal,
-    }),
-    fetch(
-      `https://en.wikipedia.org/w/api.php?` +
-        new URLSearchParams({
-          action: 'query',
-          list: 'recentchanges',
-          rcnamespace: '0',
-          rctype: 'edit|new',
-          rcprop: 'title|comment|timestamp|sizes',
-          rcshow: '!bot|!minor|!redirect',
-          rclimit: '25',
-          format: 'json',
-          formatversion: '2',
-          origin: '*',
-        }).toString(),
-      { signal }
-    ),
-  ]);
+    }
+  );
+
+  if (!featuredRes.ok) {
+    feedDateLabel = yesterday.label;
+    featuredRes = await fetch(
+      `https://en.wikipedia.org/api/rest_v1/feed/featured/${yesterday.y}/${yesterday.m}/${yesterday.d}`,
+      {
+        headers: { Accept: 'application/json' },
+        signal,
+      }
+    );
+  }
+
+  const recentRes = await recentPromise;
 
   if (!featuredRes.ok) {
     throw new Error(`Wikipedia feed unavailable (HTTP ${featuredRes.status})`);
@@ -211,13 +233,32 @@ async function fetchDirectlyFromWikipedia(
     onthisday?: Array<{ pages?: RestArticle[] }>;
   };
 
+  const pickPhoto = (art: RestArticle): string | undefined => {
+    const orig = art.originalimage;
+    if (
+      orig?.source &&
+      isAuthenticRealPhotoUrl(orig.source) &&
+      (orig.width ?? 0) >= 320 &&
+      (orig.width ?? 0) <= 2200
+    ) {
+      return orig.source;
+    }
+    const thumb = art.thumbnail;
+    if (thumb?.source && isAuthenticRealPhotoUrl(thumb.source) && (thumb.width ?? 0) >= 180) {
+      if (thumb.source.includes('upload.wikimedia.org') && /\/\d+px-/.test(thumb.source)) {
+        return thumb.source.replace(/\/\d+px-/, '/960px-');
+      }
+      return thumb.source;
+    }
+    return undefined;
+  };
+
   const toItem = (art: RestArticle): DynamicHomepageItem | null => {
     const title = (art.titles?.normalized || art.title || '').trim();
     const extract = (art.extract || art.description || '').trim();
     if (!title || EXCLUDED_TITLE_REGEX.test(title) || extract.length < 40) return null;
     const cat = inferCategoryFromText(`${title} ${art.description || ''} ${extract}`);
-    const thumb = art.thumbnail?.source;
-    const verifiedThumb = thumb && isAuthenticRealPhotoUrl(thumb) ? thumb : undefined;
+    const verifiedThumb = pickPhoto(art);
 
     return {
       slug: encodeWikiSlug(title),
@@ -237,19 +278,23 @@ async function fetchDirectlyFromWikipedia(
   };
 
   const featuredPool: DynamicHomepageItem[] = [];
-  if (feedJson.tfa) {
-    const tfaItem = toItem(feedJson.tfa);
-    if (tfaItem) featuredPool.push(tfaItem);
-  }
+  const featuredSeen = new Set<string>();
+  const pushFeatured = (art?: RestArticle) => {
+    const item = art ? toItem(art) : null;
+    if (!item) return;
+    const key = item.title.toLowerCase();
+    if (!featuredSeen.has(key)) {
+      featuredSeen.add(key);
+      featuredPool.push(item);
+    }
+  };
+
+  pushFeatured(feedJson.tfa);
   for (const story of feedJson.news ?? []) {
-    const first = story.links?.[0];
-    const item = first ? toItem(first) : null;
-    if (item) featuredPool.push(item);
+    pushFeatured(story.links?.[0]);
   }
-  for (const event of (feedJson.onthisday ?? []).slice(0, 6)) {
-    const first = event.pages?.[0];
-    const item = first ? toItem(first) : null;
-    if (item) featuredPool.push(item);
+  for (const event of (feedJson.onthisday ?? []).slice(0, 8)) {
+    pushFeatured(event.pages?.[0]);
   }
 
   const mostReadItems = (feedJson.mostread?.articles ?? [])
@@ -257,11 +302,13 @@ async function fetchDirectlyFromWikipedia(
     .filter((i): i is DynamicHomepageItem => Boolean(i));
 
   if (featuredPool.length === 0 && mostReadItems.length > 0) {
-    featuredPool.push(mostReadItems[0]);
+    featuredPool.push(...mostReadItems.slice(0, 5));
   }
   if (featuredPool.length === 0) {
     throw new Error('No live featured articles returned from Wikipedia.');
   }
+
+  featuredPool.sort((a, b) => Number(Boolean(b.heroImage)) - Number(Boolean(a.heroImage)));
 
   const featured = featuredPool[rotation % featuredPool.length];
   const used = new Set<string>([featured.title.toLowerCase()]);
@@ -278,13 +325,20 @@ async function fetchDirectlyFromWikipedia(
     }
   }
 
-  const popularTopics: DynamicPopularTopic[] = mostReadItems.slice(0, 5).map((item) => ({
-    label: item.title,
-    mobileLabel: shortenLabel(item.title, 18),
-    slug: item.slug,
-    wikiTitle: item.wikiTitle,
-    viewsLabel: item.viewsLabel,
-  }));
+  const popPool = mostReadItems.filter((item) => !used.has(item.title.toLowerCase()));
+  const popSource = popPool.length >= 5 ? popPool : mostReadItems;
+  const popOffset = popSource.length > 5 ? (rotation * 2) % popSource.length : 0;
+  const popularTopics: DynamicPopularTopic[] = [];
+  for (let i = 0; i < popSource.length && popularTopics.length < 5; i++) {
+    const item = popSource[(popOffset + i) % popSource.length];
+    popularTopics.push({
+      label: item.title,
+      mobileLabel: shortenLabel(item.title, 18),
+      slug: item.slug,
+      wikiTitle: item.wikiTitle,
+      viewsLabel: item.viewsLabel,
+    });
+  }
 
   const recentlyUpdated: DynamicHomepageItem[] = [];
   if (recentRes.ok) {
@@ -355,35 +409,37 @@ export async function fetchHomepageFeed(options?: {
   const force = Boolean(options?.force);
   const rotation = options?.rotation ?? 0;
 
-  try {
-    const params = new URLSearchParams();
-    if (force) params.set('force', '1');
-    if (rotation > 0) params.set('rotation', String(rotation));
+  if (canUseBackendApi()) {
+    try {
+      const params = new URLSearchParams();
+      if (force) params.set('force', '1');
+      if (rotation > 0) params.set('rotation', String(rotation));
 
-    const queryStr = params.toString();
-    const res = await fetch(`/api/homepage${queryStr ? `?${queryStr}` : ''}`, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal: options?.signal,
-    });
+      const queryStr = params.toString();
+      const res = await fetch(getApiUrl(`/api/homepage${queryStr ? `?${queryStr}` : ''}`), {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: options?.signal,
+      });
 
-    if (res.ok) {
-      const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('application/json')) {
-        const json = (await res.json()) as HomepageFeedData;
-        if (json?.featured && Array.isArray(json.trending)) {
-          const cleaned = cleanDeduplicateHomepage(json);
-          saveCachedHomepage(cleaned);
-          return cleaned;
+      if (res.ok) {
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const json = (await res.json()) as HomepageFeedData;
+          if (json?.featured && Array.isArray(json.trending)) {
+            const cleaned = cleanDeduplicateHomepage(json);
+            saveCachedHomepage(cleaned);
+            return cleaned;
+          }
         }
       }
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') throw err;
+      // Fall through to direct Wikipedia fetch
     }
-  } catch (err) {
-    if ((err as Error)?.name === 'AbortError') throw err;
-    // Fall through to direct Wikipedia fetch
   }
 
-  // Fallback: direct CORS call to official Wikipedia APIs
+  // Fallback / GitHub Pages static mode: direct CORS call to official Wikipedia APIs
   const direct = await fetchDirectlyFromWikipedia(rotation, options?.signal);
   saveCachedHomepage(direct);
   return direct;
